@@ -1,0 +1,53 @@
+# collected data and outputs (append-only, kept locally, not in git)
+data/
+logs/
+reports/
+*.parquet
+*.gz
+*.png
+
+# transaction-proxy is its own repo: https://github.com/4lex-4shaw/gpu-transaction-proxy
+txn/
+
+# environments and caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.cache/
+
+# secrets, credentials, local env
+.env
+.env.*
+*.key
+*.pem
+secrets*
+credentials*
+*cookie*
+*session*
+
+# browser profiles / Playwright auth
+browser-profile/
+browser-profiles/
+.playwright/
+playwright/.auth/
+**/chrome-profile/
+**/chromium-profile/
+
+# probe / scratch outputs
+probe*.txt
+
+# OS / editor
+.DS_Store
+*.swp
+*~
+
+# internal planning notes (local machine paths / personal context; not published)
+gpu_rental_tracking_plan.md
+nvda_endpoints.md
+token_cost_estimate.md
