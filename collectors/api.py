@@ -67,8 +67,12 @@ def aws_ondemand(ctx):
                 ctx.add(gpu_raw=g, price=v["price"], unit="instance_hr", gpus=n, region=reg, provider="AWS",
                         segment="hyperscaler", sku=it, raw_ref=r.raw_ref, url=u)
 
-def aws_spot(ctx):
-    r = ctx.get("https://website.spot.ec2.aws.a2z.com/spot.js", ext="js")
+VANTAGE_URL = "https://instances.vantage.sh/instances.json"
+AWS_SPOT_US_REGIONS = ["us-east-1", "us-east-2", "us-west-1", "us-west-2"]
+
+def _aws_spot_legacy_spotjs(ctx, r):
+    """Old feed: website.spot.ec2.aws.a2z.com/spot.js froze on 2024-05-13 (Last-Modified) and served identical prices
+    every day through 2026-12-17. Kept only so archived raw files still re-parse."""
     d = json.loads(re.sub(r"^callback\(|\);?\s*$", "", r.text.strip()))
     for reg in d["config"]["regions"]:
         for t in reg["instanceTypes"]:
@@ -79,11 +83,90 @@ def aws_spot(ctx):
                         g, n = AWS_GPU[s["size"]]
                         ctx.add(gpu_raw=g, price=p, unit="instance_hr", gpus=n, price_type="spot", region=reg["region"],
                                 provider="AWS", segment="hyperscaler", sku=s["size"], raw_ref=r.raw_ref)
-    # interruption advisor (stored raw only; rows get band in extra)
+
+def _num(x):
     try:
-        ctx.get("https://spot-bid-advisor.s3.amazonaws.com/spot-advisor-data.json", ext="json")
-    except Exception:
-        pass
+        v = float(x)
+        return v if v > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+def _vantage_filter(instances):
+    """Keep only GPU instance types mapped in AWS_GPU, with just the US-region linux on-demand/spot_min/spot_max."""
+    out = []
+    for it in instances:
+        name = it.get("instance_type")
+        if name not in AWS_GPU:
+            continue
+        pr = {}
+        for reg in AWS_SPOT_US_REGIONS:
+            lin = ((it.get("pricing") or {}).get(reg) or {}).get("linux") or {}
+            keep = {k: lin[k] for k in ("ondemand", "spot_min", "spot_max") if lin.get(k) not in (None, "")}
+            if keep:
+                pr[reg] = {"linux": keep}
+        out.append({"instance_type": name, "GPU": it.get("GPU"), "GPU_model": it.get("GPU_model"),
+                    "GPU_memory": it.get("GPU_memory"), "pricing": pr})
+    return out
+
+def _aws_spot_vantage_rows(ctx, instances, raw_ref):
+    for it in instances:
+        name = it.get("instance_type")
+        if name not in AWS_GPU:
+            continue
+        g, n = AWS_GPU[name]
+        try:
+            vg = float(it.get("GPU"))
+        except (TypeError, ValueError):
+            vg = None
+        for reg in AWS_SPOT_US_REGIONS:
+            lin = ((it.get("pricing") or {}).get(reg) or {}).get("linux") or {}
+            smin, smax, od = _num(lin.get("spot_min")), _num(lin.get("spot_max")), _num(lin.get("ondemand"))
+            if smin is None:
+                continue
+            # spot_min = cheapest AZ spot price in the region (best available spot); spot_max kept as metadata.
+            ctx.add(gpu_raw=g, price=smin, unit="instance_hr", gpus=n, price_type="spot", region=reg,
+                    provider="AWS", segment="hyperscaler", sku=name, raw_ref=raw_ref, url=VANTAGE_URL,
+                    extra={"feed": "vantage", "spot_min": smin, "spot_max": smax, "ondemand_instance_hr": od,
+                           "price_basis": "spot_min", "vantage_gpu_count": vg, "vantage_gpu_model": it.get("GPU_model")})
+
+def aws_spot(ctx):
+    """AWS EC2 Spot GPU prices from the public, no-auth Vantage instances feed (instances.vantage.sh/instances.json).
+    Replaces the frozen spot.js feed (2026-12-17). The ~325 MB download is filtered in memory; only the mapped GPU
+    instance rows for US regions are archived as the raw artifact. Price = spot_min per instance / GPU count."""
+    files = getattr(ctx, "files", None)
+    if files is not None:   # reparse replay: archived vantage subset (json) or legacy spot.js
+        if any(f.name.endswith(".js.gz") for f in files):
+            r = ctx.get("https://website.spot.ec2.aws.a2z.com/spot.js", ext="js")
+            _aws_spot_legacy_spotjs(ctx, r)
+            try:
+                ctx.get("https://spot-bid-advisor.s3.amazonaws.com/spot-advisor-data.json", ext="json")
+            except Exception:
+                pass
+            return
+        r = ctx.get(VANTAGE_URL, ext="json")
+        d = r.json()
+        _aws_spot_vantage_rows(ctx, d["instances"] if isinstance(d, dict) else d, r.raw_ref)
+        return
+    resp = None; last = None
+    for a in range(3):
+        try:
+            resp = ctx.s.get(VANTAGE_URL, timeout=(30, 180))
+            if resp.status_code >= 400:
+                last = RuntimeError(f"HTTP {resp.status_code} {VANTAGE_URL}"); resp = None; time.sleep(2 * (a + 1)); continue
+            break
+        except Exception as ex:
+            last = ex; resp = None; time.sleep(2 * (a + 1))
+    if resp is None:
+        raise last
+    subset = _vantage_filter(resp.json())
+    del resp
+    if not any(_num(((i["pricing"].get(reg) or {}).get("linux") or {}).get("spot_min")) for i in subset for reg in AWS_SPOT_US_REGIONS):
+        raise RuntimeError("vantage feed: no numeric spot_min for mapped GPU instances in US regions")
+    payload = {"feed": "vantage", "source_url": VANTAGE_URL, "regions": AWS_SPOT_US_REGIONS,
+               "note": "filtered subset of instances.json: AWS_GPU instance types, US regions, linux ondemand/spot_min/spot_max",
+               "instances": subset}
+    ref = ctx._archive(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode(), "json")
+    _aws_spot_vantage_rows(ctx, subset, ref)
 
 # ---- Azure ----
 AZ_SKUS = {"Standard_ND96isr_H100_v5": ("H100 SXM", 8), "Standard_ND96isr_H200_v5": ("H200", 8),

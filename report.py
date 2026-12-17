@@ -35,6 +35,12 @@ def load():
     direct = {"lambdalabs", "nebius", "verda", "hyperstack", "digitalocean", "denvr", "voltagepark", "crusoe", "latitude", "paperspace", "vultr"}
     dup = df["provider"].str.startswith("Shadeform:") & df["provider"].str.split(":").str[1].isin(direct)
     df = df[~dup]
+    # aws_spot: from 2026-12-17 the source reads the live Vantage feed; rows from the frozen legacy spot.js feed
+    # (raw *.js.gz, last modified 2024-05-13) are ignored on any day that also has Vantage-feed rows.
+    aws = df["source"] == "aws_spot"
+    legacy = aws & df["raw_file_ref"].astype(str).str.contains(r"\.js\.gz$", regex=True)
+    live_days = set(df.loc[aws & df["url"].astype(str).str.contains("instances.vantage.sh"), "date"])
+    df = df[~(legacy & df["date"].isin(live_days))]
     return df[df["sanity_ok"]]
 
 def latest_snapshot(d):

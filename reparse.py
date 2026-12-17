@@ -29,6 +29,11 @@ def _pick(source, url, files):
             head = gzip.open(f).read(4000).decode("utf-8", "ignore")
             if f'"{reg}"' in head: return f
         return None
+    if source == "aws_spot":   # legacy runs archived spot.js + spot-advisor json; Vantage runs archive one filtered json
+        js = [f for f in files if f.name.endswith(".js.gz")]
+        if "spot.js" in url and js: return js[0]
+        js_json = [f for f in files if f.name.endswith(".json.gz")]
+        return js_json[0] if "vantage" in url and js_json and not js else None
     if source == "nebius_spot":   # current-price list vs 24h list-series (only the series has "points")
         want = "list-series" in url
         for f in files:
