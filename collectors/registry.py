@@ -5,7 +5,7 @@ def _cfg(name):
 
 # order: fx first. (name, fn, kind)
 SOURCES = [("ecb_fx", api.ecb_fx, "api")]
-SOURCES += [(n, getattr(api, n), "api") for n in ["aws_ondemand", "aws_spot", "azure", "oci", "vast", "runpod", "akash", "shadeform", "gpueconomy", "nebius_spot", "hyperbolic"]]
+SOURCES += [(n, getattr(api, n), "api") for n in ["aws_ondemand", "aws_spot", "azure", "oci", "vast", "runpod", "akash", "shadeform", "gpueconomy", "nebius_spot", "hyperbolic", "prime_intellect"]]
 SOURCES += [(n, getattr(html, n), "index_html") for n in ["ornn", "silicondata", "computeprices", "gcp_spot", "spheron"]]
 SOURCES += [(n, _cfg(n), "headless" if c.get("mode") == "headless" else "html") for n, c in html.CONFIGS.items()]
 
@@ -13,7 +13,6 @@ SOURCES += [(n, _cfg(n), "headless" if c.get("mode") == "headless" else "html") 
 PENDING = {
     "gcp_billing_api": "needs free GCP API key (Cloud Billing Catalog); HTML GPU-component page collected via headless as 'gcp'",
     "sfcompute_orderbook": "needs SF Compute Bearer token",
-    "primeintellect_api": "needs API key (homepage 'from' prices collected as primeintellect_html)",
     "ornn_api": "needs key; free HTML pages collected as 'ornn'",
     "silicondata_api": "paid; latest HTML reading collected",
     "lambda_api": "needs key; HTML collected",

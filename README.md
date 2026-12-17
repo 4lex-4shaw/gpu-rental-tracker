@@ -80,6 +80,7 @@ The report takes the median per provider first, then the median across providers
 ## Spot vs bid
 
 - **Spot** (`price_type` `spot` or `preemptible`) means a provider's own interruptible list price: AWS, Azure, GCP, CoreWeave, Nebius (live API), Together AI, Jarvislabs, Verda, DigitalOcean, Hyperstack, Spheron, and Shadeform spot listings.
+  - Prime Intellect (`prime_intellect`, API key `PRIME_INTELLECT_API_KEY` from the environment or `.env`): GPU-sandbox spot and on-demand prices come from the official docs table (`docs.primeintellect.ai/sandboxes/gpus.md`, fetched each run), because the authenticated `GET /api/v1/sandbox/gpu-availability?spot=true|false` returns availability booleans only; those are stored per row in `stock_status`/`extra.available`. Hosted Training on-demand rates and availability come live from `GET /api/v1/training/available-fft-models` (tier `hosted_training`).
   - AWS spot (`aws_spot`) comes from the public Vantage feed `instances.vantage.sh/instances.json` since 2026-12-17: `spot_min` (cheapest AZ in the region) per instance divided by GPU count, US regions only (us-east-1, us-east-2, us-west-1, us-west-2); `spot_max` and on-demand are kept in `extra`. Only the mapped GPU instance rows are archived. The earlier feed (`spot.js`) had been frozen since 2024-05-13; its rows are ignored in reports on days that also have Vantage rows.
 - **Bid** (`interruptible_bid`) is the Vast.ai interruptible minimum bid. It is a floor to bid against, not a clearing price, so the reports show it in its own column.
 - Excluded from the Spot median:

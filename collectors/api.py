@@ -1,6 +1,6 @@
 """JSON/API collectors (no login)."""
 from __future__ import annotations
-import datetime as dt, json, re, time, urllib.parse
+import datetime as dt, gzip, json, os, re, time, urllib.parse
 import core
 
 FX_SOURCES = [  # (name, url, parser). ECB first; frankfurter republishes the same ECB reference rates.
@@ -361,3 +361,152 @@ def gpueconomy(ctx):
                 ctx.add(gpu_raw="H100 SXM", price=row[col], price_type="median_aggregate", tier=tier, provider="GPU Economy",
                         segment="index", sku=f"GPUEconomy weekly median ({tier})", as_of=row.get("week_start"), region="global",
                         raw_ref=r.raw_ref, extra={"vintage": row.get("vintage"), "providers": row.get("providers"), "quotes": row.get("quotes")})
+
+# ---- Prime Intellect (GPU sandboxes + hosted-training on-demand) ----
+PI_API = "https://api.primeintellect.ai/api/v1"
+PI_SANDBOX_AVAIL = PI_API + "/sandbox/gpu-availability"
+PI_FFT_MODELS = PI_API + "/training/available-fft-models"
+PI_SANDBOX_DOCS = "https://docs.primeintellect.ai/sandboxes/gpus.md"
+PI_GPU = {  # canonical GPUType -> gpu_raw label understood by core.canon_gpu
+    "H200_141GB": "H200", "H100_80GB": "H100 SXM", "A100_80GB": "A100 80GB",
+    "RTX_PRO_6000B_96GB": "RTX PRO 6000", "RTX_PRO_6000": "RTX PRO 6000", "B200_180GB": "B200", "B300_262GB": "B300",
+}
+
+def _pi_key():
+    """PRIME_INTELLECT_API_KEY from the environment, else from <repo>/.env. Never logged or archived."""
+    k = os.environ.get("PRIME_INTELLECT_API_KEY", "").strip()
+    if not k:
+        p = core.ROOT / ".env"
+        if p.exists():
+            for line in p.read_text().splitlines():
+                line = line.strip()
+                if line.startswith("export "): line = line[7:].strip()
+                if line.startswith("PRIME_INTELLECT_API_KEY="):
+                    k = line.split("=", 1)[1].strip().strip('"').strip("'")
+    return k
+
+def _pi_get(ctx, url, key):
+    """GET (optionally with bearer key); archives only the response body. Errors never include the key."""
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    last = None
+    for a in range(3):
+        try:
+            r = ctx.s.get(url, headers=headers, timeout=core.HTTP_TIMEOUT)
+        except Exception as ex:
+            last = RuntimeError(f"{type(ex).__name__} {url}"); time.sleep(2 * (a + 1)); continue
+        if r.status_code == 429 and a < 2:
+            time.sleep(5 * (a + 1)); continue
+        if r.status_code >= 400:
+            ctx._archive(r.content, f"http{r.status_code}.txt")
+            raise RuntimeError(f"HTTP {r.status_code} {url}")
+        r.raw_ref = ctx._archive(r.content, "md" if url.endswith(".md") else "json")
+        return r
+    raise last
+
+def _pi_sandbox_prices(md):
+    """Parse the 'Supported GPUs & pricing' table of docs.primeintellect.ai/sandboxes/gpus.md.
+    -> {GPUType: {'on_demand': float, 'spot': float}}"""
+    out = {}
+    for line in md.splitlines():
+        if not line.strip().startswith("|"): continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) < 5: continue
+        m = re.search(r"`([A-Z0-9_]+)`", cells[2])
+        if not m: continue
+        def money(c):
+            mm = re.search(r"\$\s*([0-9]+(?:\.[0-9]+)?)", c.replace("\\$", "$"))
+            return float(mm.group(1)) if mm else None
+        od, sp = money(cells[3]), money(cells[4])
+        if od is None and sp is None: continue
+        out[m.group(1)] = {"on_demand": od, "spot": sp}
+    return out
+
+def _pi_avail_map(j):
+    return {g.get("gpu_type"): g for g in (j or {}).get("gpus", []) if isinstance(g, dict)}
+
+def _pi_replay_tag(f, files):
+    """Classify an archived prime_intellect response: docs | fft | spot | ondemand.
+    Live runs archive in order docs, availability spot=true, availability spot=false, fft-models, so the earlier
+    availability file in a run group is spot. A lone availability file is treated as spot."""
+    txt = gzip.open(f).read().decode("utf-8", "ignore")
+    if f.name.endswith(".md.gz"): return "docs"
+    if '"pricePerGpuHour"' in txt or '"onDemand"' in txt: return "fft"
+    if '"gpus"' in txt:
+        av = []
+        for g in sorted(files, key=lambda x: x.name):
+            if ".http" in g.name or not g.name.endswith(".json.gz"): continue
+            t = gzip.open(g).read().decode("utf-8", "ignore")
+            if '"gpus"' in t and '"pricePerGpuHour"' not in t: av.append(g.name)
+        return "spot" if len(av) <= 1 or av.index(f.name) == 0 else "ondemand"
+    return None
+
+def prime_intellect(ctx):
+    """Prime Intellect GPU prices + live availability.
+    - GPU sandboxes: GET /api/v1/sandbox/gpu-availability?spot=true|false (bearer key) returns availability booleans
+      only, so prices come from Prime Intellect's official docs table (docs.primeintellect.ai/sandboxes/gpus.md,
+      fetched every run): on-demand and spot $/GPU/hr. Availability is attached per GPU and price type.
+    - Hosted Training on-demand: GET /api/v1/training/available-fft-models returns live pricePerGpuHour and
+      availableNow/atCapacity per GPU type (tier 'hosted_training')."""
+    files = getattr(ctx, "files", None)
+    docs = av_spot = av_od = fft = None
+    errs = []
+    if files is not None:
+        for f in sorted(files, key=lambda x: x.name):
+            if ".http" in f.name: continue
+            tag = _pi_replay_tag(f, files)
+            txt = gzip.open(f).read().decode("utf-8", "ignore")
+            ref = str(f.relative_to(core.DATA.parent)) if core.DATA.parent in f.parents else str(f)
+            if tag == "docs": docs = (txt, ref)
+            elif tag == "fft": fft = (json.loads(txt), ref)
+            elif tag == "spot": av_spot = (json.loads(txt), ref)
+            elif tag == "ondemand": av_od = (json.loads(txt), ref)
+        ctx.raw_refs.extend(x[1] for x in (docs, av_spot, av_od, fft) if x)
+    else:
+        key = _pi_key()
+        if not key:
+            raise RuntimeError("PRIME_INTELLECT_API_KEY not set (env or .env)")
+        try:
+            r = _pi_get(ctx, PI_SANDBOX_DOCS, None); docs = (r.text, r.raw_ref)
+        except Exception as ex:
+            errs.append(f"docs: {ex}")
+        for spot in (True, False):
+            try:
+                r = _pi_get(ctx, f"{PI_SANDBOX_AVAIL}?gpu_count=1&spot={'true' if spot else 'false'}", key)
+                if spot: av_spot = (r.json(), r.raw_ref)
+                else: av_od = (r.json(), r.raw_ref)
+            except Exception as ex:
+                errs.append(f"availability spot={spot}: {ex}")
+        try:
+            r = _pi_get(ctx, PI_FFT_MODELS, key); fft = (r.json(), r.raw_ref)
+        except Exception as ex:
+            errs.append(f"fft-models: {ex}")
+        if docs is None and fft is None:
+            raise RuntimeError("prime_intellect: no price source: " + "; ".join(errs))
+
+    if docs is not None:
+        avs, avo = _pi_avail_map(av_spot[0]) if av_spot else {}, _pi_avail_map(av_od[0]) if av_od else {}
+        for gt, pr in _pi_sandbox_prices(docs[0]).items():
+            g = PI_GPU.get(gt, gt)
+            alias = {"RTX_PRO_6000": "RTX_PRO_6000B_96GB"}.get(gt, gt)   # docs create-name vs API canonical enum
+            for ptype, av, avresp in (("spot", avs.get(alias), av_spot), ("on_demand", avo.get(alias), av_od)):
+                if pr.get(ptype) is None: continue
+                avail = av.get("available") if av else None
+                ctx.add(gpu_raw=g, price=pr[ptype], unit="gpu_hr", gpus=1, price_type=ptype, provider="Prime Intellect",
+                        segment="neocloud", sku=f"sandbox {gt} {ptype}", tier="gpu_sandbox",
+                        stock=("available" if avail else "unavailable") if avail is not None else None,
+                        raw_ref=docs[1], url=PI_SANDBOX_DOCS,
+                        extra={"product": "gpu_sandbox", "price_source": PI_SANDBOX_DOCS, "gpu_type": gt,
+                               "availability_source": (PI_SANDBOX_AVAIL + ("?spot=true" if ptype == "spot" else "?spot=false")) if avresp else None,
+                               "available": avail, "sxm": av.get("sxm") if av else None,
+                               "availability_raw_ref": avresp[1] if avresp else None})
+    if fft is not None:
+        for it in (fft[0] or {}).get("onDemand", []) or []:
+            gt = it.get("gpuType"); p = it.get("pricePerGpuHour")
+            if p in (None, "") or not gt: continue
+            an, ac = it.get("availableNow"), it.get("atCapacity")
+            stock = "at_capacity" if ac else (("available" if an else "busy") if an is not None else None)
+            ctx.add(gpu_raw=PI_GPU.get(gt, gt), price=p, unit="gpu_hr", gpus=1, price_type="on_demand", provider="Prime Intellect",
+                    segment="neocloud", sku=f"hosted-training {gt} on_demand", tier="hosted_training", stock=stock,
+                    raw_ref=fft[1], url=PI_FFT_MODELS,
+                    extra={"product": "hosted_training", "gpu_type": gt, "availableNow": an, "atCapacity": ac,
+                           "isBeta": it.get("isBeta"), "discountLabel": it.get("discountLabel"), "ownedType": it.get("ownedType")})
