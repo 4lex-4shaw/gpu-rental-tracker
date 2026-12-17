@@ -8,7 +8,7 @@ from urllib3.util import Timeout as _Urllib3Timeout
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("NVDA_DATA", str(ROOT / "data")))
 RAW, OBS, RUNS = DATA / "raw", DATA / "obs", DATA / "runs"
-PARSER_VERSION = "3"   # v3 (2026-12-17): true spot/preemptible fixes (Nebius floor -> spot_floor, Together preemptible, Jarvislabs spot, Shadeform spot, Silicon Data history/regional). v2 v2 (2026-10-16): B300/GB300 first-class (aliases, rack/NVL72 per-GPU, AWS B300 bounds, CoreWeave spot, computeprices B300)
+PARSER_VERSION = "4"   # v4 (2026-12-17): nebius_spot maps GPU from platform id (H100 NVLink title is SXM, not NVL). v3 (2026-12-17): true spot/preemptible fixes (Nebius floor -> spot_floor, Together preemptible, Jarvislabs spot, Shadeform spot, Silicon Data history/regional). v2 v2 (2026-10-16): B300/GB300 first-class (aliases, rack/NVL72 per-GPU, AWS B300 bounds, CoreWeave spot, computeprices B300)
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 
 # Per-request timeouts so one stalled source (e.g. Cloudflare drip) cannot hang a run.

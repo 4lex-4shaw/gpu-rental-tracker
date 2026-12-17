@@ -240,9 +240,13 @@ def nebius_spot(ctx):
         if unit_t != "gpu hour" or (pr.get("currency") or "usd").lower() != "usd": continue
         plat = (it.get("computeInstance") or {}).get("platform", "")
         title = it.get("productTitle", "")
-        ctx.add(gpu_raw=title.replace("Preemptible", "").replace("®", "").strip() or plat, price=pr.get("value"), unit="gpu_hr", price_type="spot",
+        # map from the platform id (gpu-h100-sxm, gpu-b200-sxm-a, gpu-rtx6000): titles say "H100 NVLink", which would read as H100 NVL
+        pm_ = re.match(r"^gpu-([a-z0-9]+?)(?:-sxm)?(?:-[a-z])?$", plat)
+        base = pm_.group(1).upper() if pm_ else ""
+        graw = {"RTX6000": "RTX PRO 6000"}.get(base, f"{base} SXM" if base in ("H100", "H200", "B200", "B300") else base) or title
+        ctx.add(gpu_raw=graw, price=pr.get("value"), unit="gpu_hr", price_type="spot",
                 provider="Nebius", segment="neocloud", sku=f"{plat} {it.get('skuId', '')}".strip(), region=it.get("region", ""), raw_ref=r.raw_ref,
-                as_of=it.get("effectiveTime"), extra=dict(hist.get((it.get("skuId"), it.get("region")), {}), platform=plat))
+                as_of=it.get("effectiveTime"), extra=dict(hist.get((it.get("skuId"), it.get("region")), {}), platform=plat, title=title))
 
 # ---- Hyperbolic (public rental-options API, no auth) ----
 def hyperbolic(ctx):

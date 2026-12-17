@@ -29,6 +29,11 @@ def _pick(source, url, files):
             head = gzip.open(f).read(4000).decode("utf-8", "ignore")
             if f'"{reg}"' in head: return f
         return None
+    if source == "nebius_spot":   # current-price list vs 24h list-series (only the series has "points")
+        want = "list-series" in url
+        for f in files:
+            if ('"points"' in gzip.open(f).read().decode("utf-8", "ignore")) == want: return f
+        return None
     if source == "silicondata":   # one page per GPU slug in each run group: match on the page title
         slug = url.rstrip("/").rsplit("/", 1)[1].upper()
         for f in files:
