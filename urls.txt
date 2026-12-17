@@ -120,3 +120,8 @@ https://marketplace.tensordock.com/
 https://www.voltagepark.com/
 https://www.sfcompute.com/
 https://www.lambdalabs.com/service/gpu-cloud
+https://api.nebius.cloud/billing/v1alpha1/spot-price
+https://cloud.google.com/spot-vms/pricing
+https://spheron.network/pricing
+https://api.hyperbolic.xyz/v2/on-demand/rental-options
+https://www.silicondata.com/products/silicon-index/mi300x

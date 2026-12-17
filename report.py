@@ -42,6 +42,26 @@ def latest_snapshot(d):
     k = ["source", "provider", "sku_raw", "region_raw", "price_type", "tier", "gpu_model", "as_of"]
     return d.sort_values("ts").groupby(k, dropna=False).tail(1)
 
+SPOT_TYPES = ["spot", "preemptible"]   # true provider spot/preemptible list prices
+BID_TYPES = ["interruptible_bid"]       # Vast.ai interruptible min-bid (a floor to bid against, not a clearing price)
+
+def spot_clean(snap):
+    """True spot/preemptible rows only, minus known non-spot artifacts:
+    - Azure 'Spot' meters priced exactly at on-demand for the same SKU+region (tagged spot_eq_ondemand from v3; computed here for older days)
+    - Nebius pricing-page 'from $0.79/$0.99' floors (v3 stores them as spot_floor; pre-v3 rows had sku 'from $')
+    - Shadeform spot listings with 0 available regions (stale offers)"""
+    s = snap[snap.price_type.isin(SPOT_TYPES)]
+    if not len(s): return s
+    s = s[s.tier.astype(str) != "spot_eq_ondemand"]
+    od = snap[(snap.provider == "Azure") & (snap.price_type == "on_demand")][["sku_raw", "region_raw", "usd_per_gpu_hr"]].drop_duplicates(["sku_raw", "region_raw"])
+    if len(od):
+        m = s.merge(od, on=["sku_raw", "region_raw"], how="left", suffixes=("", "_od"))
+        eq = ((m["provider"] == "Azure") & ((m["usd_per_gpu_hr"] - m["usd_per_gpu_hr_od"]).abs() < 1e-6)).to_numpy()
+        s = s[~eq]
+    s = s[~((s.source == "nebius") & s.sku_raw.astype(str).str.contains("from \\$", regex=True))]
+    s = s[~(s.provider.astype(str).str.startswith("Shadeform:") & (pd.to_numeric(s.available_qty, errors="coerce") == 0))]
+    return s
+
 def source_medians(snap, ptypes, segs=None):
     s = snap[snap.price_type.isin(ptypes)]
     if segs: s = s[s.segment.isin(segs)]
@@ -88,24 +108,26 @@ def main():
         x = p[(p.gpu_model == g) & (p.segment.isin(segs))]["usd_per_gpu_hr"]
         return (x.median() if len(x) else None), len(x)
     idx = cur[cur.segment == "index"]
-    spot = source_medians(cur, ["spot", "interruptible_bid"])
+    spot = source_medians(spot_clean(cur), SPOT_TYPES); bid = source_medians(cur, BID_TYPES)
     out.append("## 1. Headline: on-demand medians by segment\n")
-    out.append("| GPU | All list (n src) | WoW | Hyperscaler | Neocloud | Marketplace | Serverless | Spot/bid med | Ornn | SemiAnalysis | Silicon Data | getdeploying med |")
-    out.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
+    out.append("| GPU | All list (n src) | WoW | Hyperscaler | Neocloud | Marketplace | Serverless | Spot med (n) | Bid | Ornn | SemiAnalysis | Silicon Data | getdeploying med |")
+    out.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     headline = {}
     for g in HEAD:
         allm, n = segmed(pm, g, ["hyperscaler", "neocloud", "marketplace", "aggregator_listing"])
         allp, _ = segmed(pmp, g, ["hyperscaler", "neocloud", "marketplace", "aggregator_listing"])
         hs, _ = segmed(pm, g, ["hyperscaler"]); nc, _ = segmed(pm, g, ["neocloud"]); mk, _ = segmed(pm, g, ["marketplace", "aggregator_listing"]); sv, _ = segmed(pm, g, ["serverless"])
         sp = spot[spot.gpu_model == g]["usd_per_gpu_hr"].median() if len(spot[spot.gpu_model == g]) else None
+        spn = int((spot.gpu_model == g).sum()); bd = bid[bid.gpu_model == g]["usd_per_gpu_hr"].median() if len(bid[bid.gpu_model == g]) else None
         def ix(prov, tier=None):
             x = idx[(idx.gpu_model == g) & (idx.provider == prov)]
             if tier is not None: x = x[x.tier == tier]
             x = x[x.price_type.isin(["index_settle", "index_composite", "median_aggregate"])]
             return x.sort_values("ts")["usd_per_gpu_hr"].iloc[-1] if len(x) else None
-        orn = ix("Ornn OCPI", ""); sa = ix("SemiAnalysis"); sd = ix("Silicon Data"); gd = ix("getdeploying")
+        orn = ix("Ornn OCPI", ""); sa = ix("SemiAnalysis"); sd = ix("Silicon Data", "neocloud"); gd = ix("getdeploying")
         headline[g] = allm
-        out.append(f"| {g} | {fmt(allm)} ({n}) | {pct(allm, allp)} | {fmt(hs)} | {fmt(nc)} | {fmt(mk)} | {fmt(sv)} | {fmt(sp)} | {fmt(orn)} | {fmt(sa)} | {fmt(sd)} | {fmt(gd)} |")
+        out.append(f"| {g} | {fmt(allm)} ({n}) | {pct(allm, allp)} | {fmt(hs)} | {fmt(nc)} | {fmt(mk)} | {fmt(sv)} | {fmt(sp)} ({spn}){'†' if 0 < spn < 3 else ''} | {fmt(bd)} | {fmt(orn)} | {fmt(sa)} | {fmt(sd)} | {fmt(gd)} |")
+    out.append("\n*Spot = true provider spot/preemptible list prices (one vote per provider; Azure spot==on-demand meters, Nebius 'from' floors and unavailable Shadeform spot excluded); † = fewer than 3 providers. Bid = Vast.ai interruptible min-bid median.*")
     out.append("\n*Ornn = transaction-settled OCPI; SemiAnalysis value carries its own as-of month (see §4); getdeploying = its own weekly cross-provider median.*\n")
 
     # 2. spreads
@@ -116,7 +138,7 @@ def main():
     out.append(f"- B200 / H100 (all-list median): **{r(headline.get('B200'), headline.get('H100_SXM'))}**; H200 / H100: **{r(headline.get('H200'), headline.get('H100_SXM'))}**; B300 / B200: **{r(headline.get('B300'), headline.get('B200'))}**")
     for g in ["H100_SXM", "H200", "B200", "B300", "GB300"]:
         od = headline.get(g); sp = spot[spot.gpu_model == g]["usd_per_gpu_hr"].median() if len(spot[spot.gpu_model == g]) else None
-        if od and sp: out.append(f"- {g} spot/bid discount vs on-demand: **{(1-sp/od)*100:.0f}%** ({fmt(sp)} vs {fmt(od)})")
+        if od and sp: out.append(f"- {g} spot discount vs on-demand: **{(1-sp/od)*100:.0f}%** ({fmt(sp)} vs {fmt(od)})")
     rv = cur[cur.price_type.str.startswith("reserved")]
     if len(rv):
         t = rv[rv.gpu_model.isin(["H100_SXM", "H200", "B200", "B300", "GB300"])].groupby(["gpu_model", "price_type"])["usd_per_gpu_hr"].median().unstack()
@@ -149,7 +171,8 @@ def main():
     # 4. indices
     out.append("## 4. Index readings (latest in week)\n")
     out.append("| Index | GPU | Value | As of | Type |\n|---|---|---|---|---|")
-    ii = idx[(idx.tier != "history")].assign(_a=pd.to_datetime(idx["as_of"], errors="coerce")).sort_values(["ts", "_a"]).groupby(["provider", "gpu_model", "tier", "price_type"]).tail(1)
+    ii = idx[(idx.tier != "history") & ~idx.tier.astype(str).str.startswith("region_")]
+    ii = ii.assign(_a=pd.to_datetime(ii["as_of"], errors="coerce")).sort_values(["ts", "_a"]).groupby(["provider", "gpu_model", "tier", "price_type"]).tail(1)
     for _, x in ii.sort_values(["provider", "gpu_model"]).iterrows():
         out.append(f"| {x.provider} {('('+x.tier+')') if x.tier else ''} | {x.gpu_model} | {fmt(x.usd_per_gpu_hr)} | {x.as_of or ''} | {x.price_type} |")
     out.append("")
@@ -258,7 +281,14 @@ def _allmed(snap, g, segs=LIST_SEGS, ptypes=("on_demand",)):
     return pm.median(), len(pm)
 
 def _spot(snap, g):
-    x = snap[(snap.gpu_model == g) & snap.price_type.isin(["spot", "interruptible_bid"])]
+    """(median of provider medians, n providers) over true spot/preemptible rows; Vast bids are separate (_bid)."""
+    x = spot_clean(snap); x = x[x.gpu_model == g]
+    if not len(x): return None, 0
+    pm = x.groupby("provider")["usd_per_gpu_hr"].median()
+    return pm.median(), len(pm)
+
+def _bid(snap, g):
+    x = snap[(snap.gpu_model == g) & snap.price_type.isin(BID_TYPES)]
     return x.groupby("provider")["usd_per_gpu_hr"].median().median() if len(x) else None
 
 def _idx(snap, prov, g, tier=""):
@@ -284,7 +314,7 @@ def main_daily(day_arg):
     cur, prv, wk = snap(D), snap(P), snap(W)
     o = [f"# GPU rental daily — {D}",
          f"USD/GPU-hr, on-demand list unless noted; provider medians then cross-provider median. vs prior day: {P or 'n/a'}; 7d base: {W or 'n/a (history <7d)'}. Deterministic, no LLM.",
-         "", "## Medians", "| GPU | All (n) | DoD | 7d | Hyper | Neo | Mkt | Srvls | Spot | Spot disc |", "|---|---|---|---|---|---|---|---|---|---|"]
+         "", "## Medians", "| GPU | All (n) | DoD | 7d | Hyper | Neo | Mkt | Srvls | Spot (n) | Bid | Spot disc |", "|---|---|---|---|---|---|---|---|---|---|---|"]
     heads = {}
     for g in DAILY_GPUS:
         a1, n = _allmed(cur, g)
@@ -292,12 +322,20 @@ def main_daily(day_arg):
         heads[g] = a1
         hs, _ = _allmed(cur, g, ["hyperscaler"]); nc, _ = _allmed(cur, g, ["neocloud"])
         mk, _ = _allmed(cur, g, ["marketplace", "aggregator_listing"]); sv, _ = _allmed(cur, g, ["serverless"], ("on_demand", "serverless_per_sec"))
-        sp = _spot(cur, g); disc = f"{(1-sp/a1)*100:.0f}%" if sp else "–"
-        o.append(f"| {g} | {fmt(a1)} ({n}) | {pct(a1, _allmed(prv, g)[0])} | {pct(a1, _allmed(wk, g)[0])} | {fmt(hs)} | {fmt(nc)} | {fmt(mk)} | {fmt(sv)} | {fmt(sp)} | {disc} |")
+        sp, spn = _spot(cur, g); bd = _bid(cur, g); disc = f"{(1-sp/a1)*100:.0f}%" if sp else "–"
+        spc = "–" if sp is None else f"{fmt(sp)} ({spn})" + ("†" if spn < 3 else "")
+        o.append(f"| {g} | {fmt(a1)} ({n}) | {pct(a1, _allmed(prv, g)[0])} | {pct(a1, _allmed(wk, g)[0])} | {fmt(hs)} | {fmt(nc)} | {fmt(mk)} | {fmt(sv)} | {spc} | {fmt(bd)} | {disc} |")
     h, b2, h2 = heads.get("H100_SXM"), heads.get("B200"), heads.get("H200")
     hs_, _ = _allmed(cur, "H100_SXM", ["hyperscaler"]); nc_, _ = _allmed(cur, "H100_SXM", ["neocloud"])
     b3, gb3 = heads.get("B300"), heads.get("GB300")
     o.append(f"\nRatios: B200/H100 {b2/h:.2f}× · H200/H100 {h2/h:.2f}× · H100 hyper/neo {hs_/nc_:.2f}×" + (f" · B300/B200 {b3/b2:.2f}×" if b3 else "") + (f" · GB300/B300 {gb3/b3:.2f}×" if gb3 and b3 else "") if h and b2 and h2 and hs_ and nc_ else "")
+    sc = spot_clean(cur); det = []
+    for g in ["GB300", "GB200", "B300", "B200", "H200", "H100_SXM", "A100_80G_SXM"]:
+        x = sc[sc.gpu_model == g]
+        if len(x):
+            pm = x.groupby("provider")["usd_per_gpu_hr"].median().sort_values()
+            det.append(f"- {g}: " + ", ".join(f"{p_} {fmt(v_)}" for p_, v_ in pm.items()))
+    if det: o += ["", "Spot by provider (provider median, $/GPU-hr; † in table = n<3):"] + det
 
     o += ["", "## Indices (value, as-of; DoD)", "| GPU | Ornn | Silicon Data | SemiAnalysis | getdeploying | GPU Economy |", "|---|---|---|---|---|---|"]
     for g in ["H100_SXM", "H200", "B200", "B300", "GB300", "A100_80G_SXM"]:

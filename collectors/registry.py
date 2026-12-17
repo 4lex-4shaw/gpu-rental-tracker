@@ -5,8 +5,8 @@ def _cfg(name):
 
 # order: fx first. (name, fn, kind)
 SOURCES = [("ecb_fx", api.ecb_fx, "api")]
-SOURCES += [(n, getattr(api, n), "api") for n in ["aws_ondemand", "aws_spot", "azure", "oci", "vast", "runpod", "akash", "shadeform", "gpueconomy"]]
-SOURCES += [(n, getattr(html, n), "index_html") for n in ["ornn", "silicondata", "computeprices"]]
+SOURCES += [(n, getattr(api, n), "api") for n in ["aws_ondemand", "aws_spot", "azure", "oci", "vast", "runpod", "akash", "shadeform", "gpueconomy", "nebius_spot", "hyperbolic"]]
+SOURCES += [(n, getattr(html, n), "index_html") for n in ["ornn", "silicondata", "computeprices", "gcp_spot", "spheron"]]
 SOURCES += [(n, _cfg(n), "headless" if c.get("mode") == "headless" else "html") for n, c in html.CONFIGS.items()]
 
 # Not collected (need login/key or quote-only/stale). Kept for reporting.
@@ -25,6 +25,9 @@ PENDING = {
     "cudo": "pricing page now 'Quote on request' for all GPUs (quote-only)",
     "ori": "ori.co/pricing now redirects to Radiant (Brookfield) marketing; no public prices",
     "massedcompute": "403 to both curl and headless Chrome (bot-blocked); covered indirectly via Shadeform:massedcompute rows",
-    "gcp_html": "GPU pricing page renders no price text even headless (tabbed/iframe tables); use Billing Catalog API once a key exists",
+    "gcp_html": "GPU pricing page renders no price text even headless (tabbed/iframe tables); use Billing Catalog API once a key exists. Spot: collected as 'gcp_spot' (us-central1 table on spot-vms/pricing)",
+    "gcp_spot_other_regions": "spot-vms/pricing embeds 40 more region tables in JSON, but their region order can't be verified; only the rendered default (us-central1) is stored",
+    "hyperbolic_spot": "rental-options lists spot capacity (spotAvailable) but no spot price; /v2/spot/rental-options 404",
+    "runpod_spot": "RunPod API spot fields are null for all GPUs",
 }
 DEFERRED = {}  # filled at runtime when a headless source can't render

@@ -14,11 +14,13 @@ CONFIGS = {
                 sections=[(r"^GPU model$", "on_demand", ["on_demand", "spot"], ""), (r"Tailored|^Price per hour$", "reserved_term", None, "tailored")],
                 max_tokens=6, region="us"),
  "nebius": dict(url="https://nebius.com/prices", segment="neocloud", provider="Nebius",
-                sections=[(r"GPU-hour \(Effective", "on_demand", ["superseded_list", "on_demand"], "effective_2026-10-01"), (r"Spot price, GPU-hour|Preemptible", "spot", None, "")],
+                sections=[(r"GPU-hour \(Effective", "on_demand", ["superseded_list", "on_demand"], "effective_2026-10-01"), (r"Spot price, GPU-hour|Preemptible", "spot_floor", ["spot_floor", "on_demand"], "pricing_page")],
                 max_tokens=6, skip_row_rx=r"with Intel CPU", region="us/eu"),
  "together": dict(url="https://www.together.ai/pricing", segment="neocloud", provider="Together AI", name_rx=r"^(HGX [HB][123]00|GB[23]00 NVL72)$",
                   sections=[(r"^Dedicated Inference$", "on_demand", None, "dedicated_inference"), (r"^GPU Clusters$", "on_demand", None, "gpu_cluster"),
-                            (r"^Preemptible Compute$", "on_demand", ["spot", "on_demand", "reserved_1m", "reserved_3m", "reserved_6m", "reserved_6m_plus"], "gpu_cluster_full")],
+                            (r"^Preemptible Compute$", "on_demand", ["spot", "on_demand", "reserved_1m", "reserved_3m", "reserved_6m", "reserved_6m_plus"], "gpu_cluster_full"),
+                    # 2026-11-13 layout: "Hardware | Preemptible | ON-Demand | Reserved (3-30d | 31-90d | 91+d)"; capacity cells read "Checking…"
+                    (r"^Preemptible$", "spot", ["spot", "on_demand", "reserved_1m", "reserved_3m"], "gpu_cluster")],
                   max_tokens=7, region="us"),
  "digitalocean": dict(url="https://www.digitalocean.com/pricing/gpu-droplets", segment="neocloud", provider="DigitalOcean",
                       name_rx=r"^NVIDIA (HGX )?(H100|H200|B300|L40S|RTX)", sections=[(r"12 Month Reserved", "reserved_1y", None, ""), (r"^Spot Plans", "spot", None, ""), (r"On-Demand Plans|GPU Droplets pricing", "on_demand", None, "")],
@@ -34,7 +36,7 @@ CONFIGS = {
  "thunder": dict(url="https://www.thundercompute.com/pricing", segment="neocloud", provider="Thunder Compute", name_rx=r"^(H100 SXM|A100 80GB|RTX A6000|L40)$",
                  sections=[(r"^Price$", "on_demand", None, "")], start=(None, None, ""), max_tokens=3, region="us"),
  "jarvislabs": dict(url="https://jarvislabs.ai/pricing", segment="neocloud", provider="Jarvislabs", name_rx=r"^NVIDIA (H200|H100|RTX Pro 6000|A100|L4)",
-                    max_tokens=8, region="in/eu"),
+                    max_tokens=12, start=("on_demand", ["on_demand", "spot"], ""), spot_below_od=True, spot_marker="%", region="in/eu"),
  "modal": dict(url="https://modal.com/pricing", segment="serverless", provider="Modal", name_rx=r"^Nvidia ", unit="gpu_sec",
                price_type="serverless_per_sec", max_tokens=3, region="us"),
  "replicate": dict(url="https://replicate.com/pricing", segment="serverless", provider="Replicate", name_rx=r"Nvidia (A100|H100|H200|L40S|B200|T4)", unit="instance_sec",
@@ -85,7 +87,12 @@ def run_config(ctx, name):
         POST[cfg["post"]](ctx, lines, ref, cfg)
     unit = cfg.get("unit", "gpu_hr")
     seen = set()
-    for row in scan(lines, cfg):
+    rows = scan(lines, cfg)
+    if cfg.get("spot_below_od"):   # v3: drop a 'spot' column value unless the same row's on-demand price is higher
+        odp = {r_["row"]: float(r_["price"]) for r_ in rows if r_["price_type"] == "on_demand"}
+        rows = [r_ for r_ in rows if r_["price_type"] != "spot" or (r_["row"] in odp and float(r_["price"]) < odp[r_["row"]]
+                                                                   and (not cfg.get("spot_marker") or cfg["spot_marker"] in r_["row"]))]
+    for row in rows:
         ptype = row["price_type"] or cfg.get("price_type")
         if ptype is None:
             continue
@@ -213,17 +220,100 @@ def ornn(ctx):
                             sku=f"OCPI {g} daily", as_of=t, region="global", raw_ref=rr.raw_ref, url=rr.url)
 
 def silicondata(ctx):
-    for slug, g in [("h100", "H100 SXM"), ("a100", "A100 80GB"), ("b200", "B200"), ("h200", "H200"), ("b300", "B300")]:
+    for slug, g in [("h100", "H100 SXM"), ("a100", "A100 80GB"), ("b200", "B200"), ("h200", "H200"), ("b300", "B300"), ("mi300x", "MI300X")]:
         try:
             r = ctx.get(f"https://www.silicondata.com/products/silicon-index/{slug}", ext="html", retries=2)
         except Exception:
             continue
         L = html_to_lines(r.text)
-        for i, t in enumerate(L):
+        for i, t in enumerate(L):   # headline reading (unchanged: tier "neocloud")
             if t.startswith("As of ") and i + 1 < len(L) and re.match(r"^[0-9.]+$", L[i + 1]):
                 ctx.add(gpu_raw=g, price=L[i + 1], price_type="index_settle", tier="neocloud", provider="Silicon Data", segment="index",
                         sku=f"Silicon Data {slug.upper()} rental index", as_of=t[6:], region="global", raw_ref=r.raw_ref, url=r.url)
                 break
+        seen = set()   # v3: trailing 30-day daily table "Date | Price (USD/hr) | Nov 17, 2026 | 7.10 ..."
+        for i, t in enumerate(L[:-1]):
+            if re.match(r"^[A-Z][a-z]{2} \d{1,2}, \d{4}$", t) and re.match(r"^[0-9]+\.[0-9]+$", L[i + 1]) and t not in seen:
+                seen.add(t)
+                ctx.add(gpu_raw=g, price=L[i + 1], price_type="index_settle", tier="history", provider="Silicon Data", segment="index",
+                        sku=f"Silicon Data {slug.upper()} daily", as_of=t, region="global", raw_ref=r.raw_ref, url=r.url)
+        # v3: embedded "rental prices by region" table (neo-cloud vs hyperscaler averages). Kept as data only;
+        # values often disagree with the headline index, so the report does not use them.
+        m = re.search(r'Neo-cloud avg.{0,200}?rows\\?":(.{0,3000}?)\]\]', r.text, re.S)
+        if m:
+            for reg, nc, hs in re.findall(r'\[\\?"([A-Za-z][A-Za-z \-]+)\\?",\\?"\$\$?([0-9.]+)\\?",\\?"\$\$?([0-9.]+)\\?"', m.group(1) + "]]"):
+                for tier, v in (("region_neocloud", nc), ("region_hyperscaler", hs)):
+                    ctx.add(gpu_raw=g, price=v, price_type="index_composite", tier=f"{tier}:{reg}", provider="Silicon Data", segment="index",
+                            sku=f"Silicon Data {slug.upper()} regional avg", region=reg, raw_ref=r.raw_ref, url=r.url,
+                            extra={"note": "page regional table; not the headline index"})
+
+# ---------- spot pages (static, no auth) ----------
+GCP_GPU = {"Nvidia B200": "B200", "Nvidia H200": "H200", "Nvidia H100": "H100 SXM", "NVIDIA L4": "L4", "NVIDIA RTX PRO 6000": "RTX PRO 6000"}
+
+def gcp_spot(ctx):
+    """cloud.google.com/spot-vms/pricing: the static HTML carries one rendered accelerator table for the page's default
+    region (asserted to be Iowa / us-central1). Prices are per whole VM per hour -> unit instance_hr, gpus from the
+    'GPUs: N' component cell. Other regions live in embedded JSON whose region order can't be verified, so they're skipped."""
+    from bs4 import BeautifulSoup
+    r = ctx.get("https://cloud.google.com/spot-vms/pricing", ext="html", timeout=(10, 120))
+    raw = r.text
+    seen = set(); n_tab = 0
+    for tm in re.finditer(r"<table", raw):
+        t0 = tm.start(); t1 = raw.find("</table>", t0)
+        seg = raw[t0:t1 + 8]
+        if "Current Spot pricing" not in seg or "GPU" not in seg or not re.search(r"<p>(a[0-9]|g[0-9])-[a-z]+-", seg): continue
+        sel = re.findall(r'aria-selected="true" data-value="([^"]+)"', raw[max(0, t0 - 80000):t0])
+        region_label = sel[-1] if sel else ""
+        mreg = re.search(r"\(([a-z]+-[a-z]+\d+)\)", region_label)
+        if not mreg: continue
+        region = mreg.group(1); n_tab += 1
+        for tr in BeautifulSoup(seg, "lxml").find_all("tr"):
+            td = [c.get_text(" ", strip=True) for c in tr.find_all(["td", "th"])]
+            if len(td) < 4: continue
+            mt, gname, comp, price = td[0], td[1], td[2], td[3]
+            pm = re.search(r"\$([0-9][0-9,]*\.?[0-9]*)\s*/\s*1 hour", price); gm = re.search(r"GPUs?:\s*(\d+)", comp)
+            if not pm or not gm or not re.match(r"^[a-z0-9]+-[a-z0-9]+-[a-z0-9]+$", mt) or (mt, region) in seen: continue
+            seen.add((mt, region))
+            g = GCP_GPU.get(gname)
+            if gname == "Nvidia A100": g = "A100 80GB" if "ultragpu" in mt else "A100 40GB"
+            if not g: continue
+            n = int(gm.group(1))
+            ctx.add(gpu_raw=g, price=float(pm.group(1).replace(",", "")), unit="instance_hr", gpus=n, price_type="spot", provider="GCP",
+                    segment="hyperscaler", sku=f"{mt} spot ({gname} x{n})", region=region, raw_ref=r.raw_ref, url=r.url,
+                    extra={"region_label": region_label})
+    if not n_tab: raise RuntimeError("GCP spot accelerator table not found")
+
+def spheron(ctx):
+    """spheron.network/pricing 'Live marketplace rates': cheapest live per-GPU on-demand + spot rate per model.
+    Rows: NN | model | arch | mem ... | $OD | /hr | [Spot | $SPOT | − | pct | %] | [Last known | date] | View."""
+    r = ctx.get("https://spheron.network/pricing", ext="html")
+    T = merge_tokens(html_to_lines(r.text))
+    try: s = next(i for i, t in enumerate(T) if "Live marketplace rates" in t)
+    except StopIteration: raise RuntimeError("Spheron live table not found")
+    i = s
+    while i < min(len(T), s + 1500):
+        if re.match(r"^\d{2}$", T[i]) and i + 1 < len(T) and core_gpu(T[i + 1]):
+            try: e = T.index("View", i)
+            except ValueError: break
+            row = T[i:e]; name = T[i + 1]
+            stale = "Last known" in row
+            prices = [(k, PRICE_RX.match(x)) for k, x in enumerate(row) if PRICE_RX.match(x)]
+            if prices and not stale:
+                od = prices[0][1].group(1)
+                ctx.add(gpu_raw=name, price=od, price_type="on_demand", provider="Spheron", segment="marketplace",
+                        sku=" | ".join(row)[:150], region="global", raw_ref=r.raw_ref, url=r.url)
+                if "Spot" in row:
+                    sk = row.index("Spot")
+                    sp = [m for k, m in prices if k > sk]
+                    if sp:
+                        ctx.add(gpu_raw=name, price=sp[0].group(1), price_type="spot", provider="Spheron", segment="marketplace",
+                                sku=" | ".join(row)[:150], region="global", raw_ref=r.raw_ref, url=r.url)
+            i = e + 1; continue
+        i += 1
+
+def core_gpu(name):
+    import core
+    return name and core.canon_gpu(name) not in (None, "UNMAPPED") and len(name) < 30
 
 def computeprices(ctx):
     r = ctx.get("https://computeprices.com/", ext="html"); L = merge_tokens(html_to_lines(r.text))

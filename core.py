@@ -8,7 +8,7 @@ from urllib3.util import Timeout as _Urllib3Timeout
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("NVDA_DATA", str(ROOT / "data")))
 RAW, OBS, RUNS = DATA / "raw", DATA / "obs", DATA / "runs"
-PARSER_VERSION = "2"   # v2 (2026-10-16): B300/GB300 first-class (aliases, rack/NVL72 per-GPU, AWS B300 bounds, CoreWeave spot, computeprices B300)
+PARSER_VERSION = "3"   # v3 (2026-12-17): true spot/preemptible fixes (Nebius floor -> spot_floor, Together preemptible, Jarvislabs spot, Shadeform spot, Silicon Data history/regional). v2 v2 (2026-10-16): B300/GB300 first-class (aliases, rack/NVL72 per-GPU, AWS B300 bounds, CoreWeave spot, computeprices B300)
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 
 # Per-request timeouts so one stalled source (e.g. Cloudflare drip) cannot hang a run.
@@ -148,8 +148,16 @@ class Ctx:
                 r = self.s.request(method, url, timeout=timeout, **kw)
                 ctype = r.headers.get("content-type", "")
                 e = ext or ("json" if "json" in ctype else "html" if "html" in ctype else "txt")
+                if r.status_code >= 400:   # archive error bodies under a distinct ext so replays never parse them as data
+                    e = f"http{r.status_code}.txt"
                 r.raw_ref = self._archive(r.content, e, source)
                 if r.status_code >= 400:
+                    if r.status_code == 429:
+                        ra = r.headers.get("Retry-After", "")
+                        wait = float(ra) if ra.replace(".", "", 1).isdigit() else 5 * 2 ** a
+                        last = RuntimeError(f"HTTP 429 {url}")
+                        if a + 1 < retries: time.sleep(min(wait, 60))
+                        continue
                     raise RuntimeError(f"HTTP {r.status_code} {url}")
                 return r
             except Exception as ex:

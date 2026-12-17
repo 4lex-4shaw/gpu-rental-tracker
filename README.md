@@ -10,12 +10,12 @@ Companion repo for transaction-side signals (occupancy, inferred fills, on-chain
 
 Chip types include H100 (SXM / PCIe / NVL), H200, B200, B300, GB200, GB300, A100, and other NVIDIA data-center and pro GPUs as they appear on source pages.
 
-About 38 sources, covering:
+About 42 sources, covering:
 
-- **Hyperscalers** — AWS on-demand and spot, Azure retail prices (including reservations), Oracle OCI, AWS Capacity Blocks
-- **Neoclouds** — CoreWeave, Lambda, Crusoe, Nebius, Together AI, DigitalOcean / Paperspace, Hyperstack, Verda, Denvr, Thunder Compute, Jarvislabs, Voltage Park, Latitude.sh, and others
-- **Marketplaces** — Vast.ai, RunPod, Akash, Salad, TensorDock (retired; see below)
-- **Aggregators and indices** — Shadeform, Prime Intellect, Ornn, Silicon Data, GPU Economy, computeprices, SemiAnalysis, getdeploying
+- **Hyperscalers** — AWS on-demand and spot, Azure retail prices (including spot and reservations), GCP spot (us-central1), Oracle OCI, AWS Capacity Blocks
+- **Neoclouds** — CoreWeave, Lambda, Crusoe, Nebius (pricing page plus its live spot-price API), Together AI (including preemptible), Hyperbolic, DigitalOcean / Paperspace, Hyperstack, Verda, Denvr, Thunder Compute, Jarvislabs, Voltage Park, Latitude.sh, and others
+- **Marketplaces** — Vast.ai, RunPod, Spheron (on-demand and spot), Akash, Salad, TensorDock (retired; see below)
+- **Aggregators and indices** — Shadeform (including spot listings), Prime Intellect, Ornn, Silicon Data (headline, 30-day daily table, regional table; H100/H200/B200/B300/A100/MI300X), GPU Economy, computeprices, SemiAnalysis, getdeploying
 - **Serverless** — Modal, Replicate, Baseten, fal.ai
 - **FX** — ECB reference rates (with Frankfurter fallbacks) for non-USD quotes
 
@@ -76,6 +76,17 @@ Keep these directories locally so the time series get longer over time.
 `usd_per_gpu_hr` = price / GPUs per instance. Per-second prices are multiplied by 3600, per-minute by 60. Azure reservations are divided by (8760 × years × GPUs). Non-USD prices use ECB daily FX.
 
 The report takes the median per provider first, then the median across providers (one vote each). Shadeform rows for clouds that are also scraped directly are dropped to avoid double-counting.
+
+## Spot vs bid
+
+- **Spot** (`price_type` `spot` or `preemptible`) means a provider's own interruptible list price: AWS, Azure, GCP, CoreWeave, Nebius (live API), Together AI, Jarvislabs, Verda, DigitalOcean, Hyperstack, Spheron, and Shadeform spot listings.
+- **Bid** (`interruptible_bid`) is the Vast.ai interruptible minimum bid. It is a floor to bid against, not a clearing price, so the reports show it in its own column.
+- Excluded from the Spot median:
+  - Azure "Spot" meters priced exactly at on-demand for the same SKU and region (tier `spot_eq_ondemand`)
+  - Nebius pricing-page "from $0.79" floors (stored as `spot_floor`)
+  - Shadeform spot listings with no available region
+- The daily table shows `Spot (n)`, where n is the number of providers. A `†` marks n < 3.
+- Instance-priced spot (GCP machine types, Shadeform 8-GPU listings, Azure VMs) is divided by GPUs per instance like everything else.
 
 ## Known-broken sources
 

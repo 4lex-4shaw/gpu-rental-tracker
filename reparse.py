@@ -29,6 +29,12 @@ def _pick(source, url, files):
             head = gzip.open(f).read(4000).decode("utf-8", "ignore")
             if f'"{reg}"' in head: return f
         return None
+    if source == "silicondata":   # one page per GPU slug in each run group: match on the page title
+        slug = url.rstrip("/").rsplit("/", 1)[1].upper()
+        for f in files:
+            head = gzip.open(f).read(300000).decode("utf-8", "ignore")
+            if re.search(rf"<title>{re.escape(slug)} Rental Price Index", head): return f
+        return None
     return files[0] if len(files) == 1 else None
 
 class ReplayCtx(core.Ctx):
@@ -59,7 +65,9 @@ def main():
             day = dt.date.fromisoformat(dd.name)
             if day < since: continue
             groups = {}
-            for f in sorted(dd.glob("*.gz")): groups.setdefault(f.name.split("_")[0], []).append(f)
+            for f in sorted(dd.glob("*.gz")):
+                if ".http" in f.name: continue   # archived HTTP error bodies (>=400) are not data
+                groups.setdefault(f.name.split("_")[0], []).append(f)
             for hms, files in groups.items():
                 ca = dt.datetime.strptime(f"{dd.name} {hms}", "%Y-%m-%d %H%M%SZ").replace(tzinfo=dt.timezone.utc)
                 ctx = ReplayCtx(src, run_id, ca, files); err = ""

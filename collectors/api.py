@@ -1,6 +1,6 @@
 """JSON/API collectors (no login)."""
 from __future__ import annotations
-import json, re, urllib.parse
+import datetime as dt, json, re, time, urllib.parse
 import core
 
 FX_SOURCES = [  # (name, url, parser). ECB first; frankfurter republishes the same ECB reference rates.
@@ -96,7 +96,8 @@ def azure(ctx):
     for sku, (g, n) in AZ_SKUS.items():
         u = "https://prices.azure.com/api/retail/prices?$filter=" + urllib.parse.quote(f"armSkuName eq '{sku}' and priceType ne 'DevTestConsumption'")
         while u:
-            r = ctx.get(u, ext="json"); d = r.json()
+            time.sleep(0.5)   # v3: the retail API rate-limits bursts (429); core.get backs off on 429
+            r = ctx.get(u, ext="json", retries=5); d = r.json()
             for it in d.get("Items", []):
                 if "Windows" in it.get("productName", "") or it.get("type") == "DevTestConsumption":
                     continue
@@ -115,6 +116,11 @@ def azure(ctx):
                 ctx.add(gpu_raw=g, price=it["retailPrice"], unit=unit, gpus=n, price_type=ptype, region=it["armRegionName"],
                         provider="Azure", segment="hyperscaler", sku=sku, raw_ref=r.raw_ref)
             u = d.get("NextPageLink")
+    # v3: some SKUs (e.g. ND H200 v5, ND GB200 v6) list a "Spot" meter at exactly the on-demand price: not a real discount.
+    od = {(x["sku_raw"], x["region_raw"]): x["price_raw"] for x in ctx.rows if x["price_type"] == "on_demand"}
+    for x in ctx.rows:
+        if x["price_type"] == "spot" and od.get((x["sku_raw"], x["region_raw"])) is not None and abs(float(x["price_raw"]) - float(od[(x["sku_raw"], x["region_raw"])])) < 1e-9:
+            x["tier"] = "spot_eq_ondemand"
 
 # ---- Oracle ----
 def oci(ctx):
@@ -187,12 +193,75 @@ def shadeform(ctx):
         c = it.get("configuration", {})
         g = c.get("gpu_type", ""); n = c.get("num_gpus") or 1
         if c.get("gpu_manufacturer") not in (None, "nvidia"): continue
-        avail = [a for a in it.get("availability", []) if a.get("available")]
-        regions = sorted({a.get("display_name") or a.get("region") for a in it.get("availability", [])})
-        ctx.add(gpu_raw=g + (" PCIe" if c.get("interconnect") == "pcie" and "H100" in g else "") + (f" {c.get('vram_per_gpu_in_gb')}GB" if "A100" in g else ""),
-                price=it["hourly_price"] / 100.0, unit="instance_hr", gpus=n, provider=f"Shadeform:{it['cloud']}", segment="aggregator_listing",
+        allav = it.get("availability", [])
+        odav = [a for a in allav if a.get("rental_type") != "spot"]   # v3: spot entries carry their own price (below)
+        avail = [a for a in odav if a.get("available")]
+        regions = sorted({a.get("display_name") or a.get("region") for a in odav})
+        gname = g + (" PCIe" if c.get("interconnect") == "pcie" and "H100" in g else "") + (f" {c.get('vram_per_gpu_in_gb')}GB" if "A100" in g else "")
+        od_inst = it["hourly_price"] / 100.0
+        ctx.add(gpu_raw=gname, price=od_inst, unit="instance_hr", gpus=n, provider=f"Shadeform:{it['cloud']}", segment="aggregator_listing",
                 sku=f"{it['cloud']}:{it.get('cloud_instance_type')}", region=(regions[0] if regions else ""),
                 available=len(avail), raw_ref=r.raw_ref, extra={"n_regions": len(regions)})
+        # v3: availability[] entries with rental_type == "spot" have hourly_price as a USD string per whole instance
+        # (e.g. excesssupply H200x8: "28.8" vs on-demand 3480 cents) -> unit instance_hr, divided by num_gpus in core.
+        by = {}
+        for a in allav:
+            if a.get("rental_type") == "spot" and a.get("hourly_price") not in (None, ""):
+                try: by.setdefault(float(a["hourly_price"]), []).append(a)
+                except (TypeError, ValueError): pass
+        for p, al in sorted(by.items()):
+            if not (0 < p < od_inst * 1.05): continue   # guard against unit drift (cents vs dollars)
+            regs = sorted({a.get("display_name") or a.get("region") or "" for a in al})
+            ctx.add(gpu_raw=gname, price=p, unit="instance_hr", gpus=n, price_type="spot", provider=f"Shadeform:{it['cloud']}",
+                    segment="aggregator_listing", sku=f"{it['cloud']}:{it.get('cloud_instance_type')} spot", region=(regs[0] if regs else ""),
+                    available=sum(1 for a in al if a.get("available")), raw_ref=r.raw_ref,
+                    extra={"n_regions": len(regs), "ondemand_instance_usd": od_inst})
+
+# ---- Nebius live spot (public billing API, no auth) ----
+def nebius_spot(ctx):
+    """api.nebius.cloud/billing/v1alpha1/spot-price: current preemptible price per SKU/region, unitTitle 'GPU hour'
+    (already per GPU). list-series adds a trailing-24h hourly avg/min/max per SKU into extra."""
+    r = ctx.get("https://api.nebius.cloud/billing/v1alpha1/spot-price?pageSize=500", ext="json")
+    d = r.json(); items = d.get("items", [])
+    hist = {}
+    try:
+        start = (ctx.collected_at - dt.timedelta(hours=24)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        h = ctx.get("https://api.nebius.cloud/billing/v1alpha1/spot-price/list-series?pageSize=500&filters.startTime=" + start +
+                    "&aggregation.granularity=GRANULARITY_HOUR_1&aggregation.method=METHOD_AVG_PRICE", ext="json", retries=2).json()
+        for s in h.get("items", []):
+            vals = [float(p["value"]) for p in s.get("points", []) if p.get("value") not in (None, "")]
+            key = (s.get("skuId") or (s.get("sku") or {}).get("id"), s.get("region"))
+            if vals: hist[key] = {"avg24h": round(sum(vals) / len(vals), 4), "min24h": min(vals), "max24h": max(vals), "n24h": len(vals)}
+    except Exception:
+        pass
+    for it in items:
+        pr = it.get("price") or {}
+        unit_t = (pr.get("unitTitle") or "").lower()
+        if unit_t != "gpu hour" or (pr.get("currency") or "usd").lower() != "usd": continue
+        plat = (it.get("computeInstance") or {}).get("platform", "")
+        title = it.get("productTitle", "")
+        ctx.add(gpu_raw=title.replace("Preemptible", "").replace("®", "").strip() or plat, price=pr.get("value"), unit="gpu_hr", price_type="spot",
+                provider="Nebius", segment="neocloud", sku=f"{plat} {it.get('skuId', '')}".strip(), region=it.get("region", ""), raw_ref=r.raw_ref,
+                as_of=it.get("effectiveTime"), extra=dict(hist.get((it.get("skuId"), it.get("region")), {}), platform=plat))
+
+# ---- Hyperbolic (public rental-options API, no auth) ----
+def hyperbolic(ctx):
+    """api.hyperbolic.xyz/v2/on-demand/rental-options: costPerHourCents is per instance of gpuCount GPUs -> instance_hr.
+    One row per (gpuType, region, form factor) at the smallest gpuCount (bigger bundles repeat the same per-GPU rate).
+    No spot price is published (supportsSpot false); spot capacity counts go into extra."""
+    r = ctx.get("https://api.hyperbolic.xyz/v2/on-demand/rental-options", ext="json")
+    d = r.json(); rows = d if isinstance(d, list) else (d.get("data") or d.get("items") or d.get("options") or d.get("rentalOptions") or [])
+    best = {}
+    for it in rows:
+        if not it.get("enabled", True) or not it.get("costPerHourCents") or not it.get("gpuCount"): continue
+        k = (it.get("gpuType"), it.get("region"), it.get("gpuFormFactor"))
+        if k not in best or it["gpuCount"] < best[k]["gpuCount"]: best[k] = it
+    for (gt, reg, ff), it in sorted(best.items(), key=lambda kv: tuple(str(x) for x in kv[0])):
+        n = int(it["gpuCount"])
+        ctx.add(gpu_raw=f"{str(gt).upper()} {ff or ''}".strip(), price=it["costPerHourCents"] / 100.0, unit="instance_hr", gpus=n,
+                price_type="on_demand", provider="Hyperbolic", segment="neocloud", sku=f"{gt} {ff or ''} x{n}".strip(), region=reg or "",
+                available=it.get("totalAvailable"), raw_ref=r.raw_ref,
+                extra={k_: it.get(k_) for k_ in ("supportsSpot", "spotAvailable", "spotNoticeSeconds", "spotOnly")})
 
 # ---- Indices ----
 def gpueconomy(ctx):
